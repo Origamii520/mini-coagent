@@ -1,0 +1,16 @@
+{
+  "name": "Mini CoAgent",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": ".."
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python"
+      ]
+    }
+  },
+  "postCreateCommand": "python -m pip install -r requirements.txt",
+  "remoteUser": "root"
+}

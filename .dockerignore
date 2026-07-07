@@ -1,0 +1,7 @@
+__pycache__/
+.pytest_cache/
+*.pyc
+report/rendered/
+report/*.aux
+report/*.log
+report/*.out

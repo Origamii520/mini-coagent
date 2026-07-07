@@ -1,0 +1,7 @@
+workload,mode,elapsed_ms,final_state_hash,matches_serial,conflict_count,undo_count,replay_count,status
+kv_inventory,serial,0.11,264ac85f33e3f767,True,0,0,0,pass
+kv_inventory,uncontrolled,45.51,078c366c6f2e2ecf,False,0,0,0,pass
+kv_inventory,coagent,46.17,264ac85f33e3f767,True,1,1,1,pass
+file_refactor,serial,0.23,30361d011eef8d20,True,0,0,0,pass
+file_refactor,uncontrolled,45.32,65ac27aacd9c4182,False,0,0,0,pass
+file_refactor,coagent,46.65,30361d011eef8d20,True,1,1,1,pass

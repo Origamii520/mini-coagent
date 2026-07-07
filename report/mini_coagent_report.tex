@@ -1,0 +1,121 @@
+\documentclass[10pt,a4paper,twocolumn,UTF8]{ctexart}
+
+\usepackage[margin=1.05cm,columnsep=0.62cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{microtype}
+\usepackage{caption}
+
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue,citecolor=blue}
+\setlength{\parindent}{1em}
+\setlength{\parskip}{0.04em}
+\hyphenpenalty=10000
+\exhyphenpenalty=10000
+\setlist[itemize]{leftmargin=1.1em,itemsep=0.04em,topsep=0.04em}
+\titlespacing*{\section}{0pt}{0.42em}{0.18em}
+\titlespacing*{\subsection}{0pt}{0.30em}{0.12em}
+\renewcommand{\refname}{References}
+\pagestyle{plain}
+
+\title{\vspace{-2.1em}\textbf{Mini CoAgent: 面向多 Agent 共享状态的轻量级并发控制运行时}}
+\author{\normalsize Zhang Xiuqi\\[-0.15em]\normalsize 东北大学 / Northeastern University\\[-0.15em]\normalsize AI Systems Practice Project}
+\date{\vspace{-1.4em}}
+
+\begin{document}
+\maketitle
+\vspace{-1.45em}
+
+\begin{abstract}\small
+本文基于 CoAgent 论文提出的多 Agent 并发控制思想，实现了一个小而精的系统原型。系统让多个确定性脚本 Agent 在共享 KVStore 与 FileWorkspace 上并发执行工具调用，在 ToolSmith 风格工具边界记录 read set、write set、资源版本号和 undo payload；运行时以预定义 logical order 作为目标串行顺序，检测后序 Agent 基于旧版本产生的 stale read，并通过 saga-style undo 与 replay 将最终状态修复到与串行参考一致。实验包含 KV inventory 与 file refactor 两个工作负载，对比 serial、uncontrolled、coagent 三种模式。结果显示 uncontrolled 在两个工作负载上均偏离串行最终状态，而 coagent 能通过冲突检测、撤销和重放恢复到 serial-equivalent final state。
+\end{abstract}
+
+\section{背景与目标}
+CoAgent 论文\cite{coagent}指出，现代 LLM Agent 系统经常把复杂任务分给多个子 Agent 并发执行；当这些 Agent 同时读写同一 git tree、Kubernetes cluster 或协作文档时，系统就进入了传统数据库意义上的并发控制问题域。经典 2PL 会在 Agent 长时间推理和工具执行期间持锁，损失并发性；OCC 虽然允许乐观执行，但一次冲突可能导致整个 Agent trajectory 被丢弃，代价过高\cite{occ}。
+
+论文的核心协议 MTPO 固定启动时的 serialization order，允许工具写入投机生效，并在发现冲突后通知受影响 Agent 修复计划；对已经落地但顺序错误的写入，则依赖工具预注册的 inverse 做 saga-style compensation\cite{saga}。本项目不复现完整 CoAgent，也不接入真实 LLM API，而是把该思想压缩为一个可运行、可测试、可评测的 Python 原型，用 deterministic scripted agents 表达 trajectory，用语义工具表达可 replay 的意图，用版本化共享资源模拟外部状态。
+
+\section{系统架构}
+\begin{center}
+\includegraphics[width=0.95\linewidth]{figures/architecture.png}
+\end{center}
+
+Mini CoAgent 的核心模块包括 Workspace、ToolRegistry、Runtime、Conflict Detector 和 Replay Engine。Workspace 维护两类命名资源：\texttt{kv:key} 与 \texttt{file:path}，每个资源都有单调递增版本。ToolRegistry 对应 ToolSmith 风格工具表：每个工具暴露 forward 语义，并为写工具注册 inverse/undo 逻辑。Runtime 提供三种执行策略：
+\begin{itemize}
+  \item \textbf{serial}: 按 logical order 完全串行执行，作为正确性基准。
+  \item \textbf{uncontrolled}: 多 Agent 并发投机执行，写入立即生效，不做并发控制。
+  \item \textbf{coagent}: 允许并发投机执行，但记录工具调用历史，在 quiescence 后检测 stale read，并对受影响操作执行 undo + replay。
+\end{itemize}
+
+每次 ToolCall 记录 call id、agent id、logical order、工具名、参数、read set、write set、before/after snapshot、undo payload、执行状态与耗时。写工具执行前保存旧值和旧版本；undo 时恢复旧值，但仍递增当前版本，从而保留可审计历史，而不是让时间倒退。
+
+\section{冲突检测与修复}
+设低 logical order 调用 $w$ 将资源 $R$ 写到版本 $v_2$，高 logical order 调用 $r$ 此前读到 $R$ 的版本 $v_1$。若 $v_1 < v_2$，则 $r$ 基于旧前提继续执行，发生读写冲突。运行时将 stale reader 加入 affected set，并把依赖其写集的后续调用一并纳入修复范围。
+
+修复分为两步。第一，按完成时间逆序 undo affected writes，模拟 saga compensation。第二，按 logical order replay affected calls。Replay 不重复写入旧 literal value，而是重新执行原始语义工具。例如 \texttt{kv\_compute\_total(quantity, price, output)} 会重新读取当前 price 并计算 total；\texttt{sync\_readme\_symbol(source, readme)} 会重新读取 refactor 后的源码符号。这一点是原型区别于简单日志回滚脚本的关键：它保留了 Agent 工具调用的语义意图。
+
+\section{实现与工作负载}
+实现使用 Python 3.11 和 \texttt{asyncio}。Agent 是确定性脚本，便于复现实验；共享状态是内存对象，便于观察版本变化和最终状态 hash。工具集包含 \texttt{kv\_get}、\texttt{kv\_put}、\texttt{kv\_increment}、\texttt{read\_file}、\texttt{write\_file}、\texttt{append\_file}、\texttt{replace\_in\_file}，以及两个语义工具 \texttt{kv\_compute\_total} 和 \texttt{sync\_readme\_symbol}。
+
+KV inventory workload 中，Agent B 的 logical order 更早，应先把 price 从 100 更新为 120；Agent A 随后应计算 $inventory \times price = 360$。uncontrolled 调度故意让 Agent A 先读旧 price，产生 stale total。File refactor workload 中，Agent A 应先把函数名 \texttt{calculate\_total} 改成 \texttt{compute\_total}，Agent B 再从源码同步 README；uncontrolled 会让 README 保留旧符号，形成跨文件不一致。
+
+\section{评测结果}
+\begin{center}
+\vspace{-0.35em}
+\centering
+\includegraphics[width=0.95\linewidth]{figures/latency_by_mode.png}\\[-0.25em]
+\includegraphics[width=0.95\linewidth]{figures/correctness_heatmap.png}\\[-0.25em]
+\includegraphics[width=0.95\linewidth]{figures/repair_counts.png}
+\captionof{figure}{实验结果。从左到右分别为执行耗时、最终状态等价性和 CoAgent 修复活动。uncontrolled 偏离 serial；coagent 通过冲突检测、undo 与 replay 恢复 serial-equivalent final state。}
+\label{fig:eval}
+\vspace{-0.45em}
+\end{center}
+
+\begin{center}
+\centering
+\scriptsize
+\begin{tabular}{llrrrr}
+\toprule
+Workload & Mode & Match & Conflict & Undo & Replay \\
+\midrule
+kv inventory & serial & 1 & 0 & 0 & 0 \\
+kv inventory & uncontrolled & 0 & 0 & 0 & 0 \\
+kv inventory & coagent & 1 & 1 & 1 & 1 \\
+file refactor & serial & 1 & 0 & 0 & 0 \\
+file refactor & uncontrolled & 0 & 0 & 0 & 0 \\
+file refactor & coagent & 1 & 1 & 1 & 1 \\
+\bottomrule
+\end{tabular}
+\captionof{table}{三种模式对比。Match 表示最终状态 hash 是否等价于 serial。}
+\label{tab:bench}
+\vspace{-0.45em}
+\end{center}
+
+图 \ref{fig:eval} 和表 \ref{tab:bench} 显示，uncontrolled 模式在两个 workload 中均产生错误最终状态；coagent 虽然允许投机并发执行，但检测到 1 次 stale-read 冲突，并通过 1 次 undo 与 1 次 replay 恢复到 serial-equivalent 结果。serial 的耗时很低，是因为脚本基准不包含人为调度延迟；uncontrolled 与 coagent 的耗时包含用于制造并发交错的 sleep，因此该实验主要展示正确性差异和修复路径，而不是声称生产级性能提升。
+
+\section{复现与工程化}
+项目按可提交仓库组织，包含源代码、测试、评测脚本、Dockerfile、DevContainer、Markdown 报告、PDF 报告和 LLM 使用声明。测试入口为 \texttt{python -m pytest tests -q}，评测入口为 \texttt{python scripts/bench.py}；评测脚本输出 final-state hash、matches-serial、conflict/undo/replay count 等指标，避免只凭肉眼判断结果。图表由 \texttt{scripts/generate\_figures.py} 根据评测数据生成，CSV 保存于 \texttt{report/results/bench\_results.csv}，保证报告图表可追溯。
+
+容器环境默认基于 \texttt{python:3.11-slim}，运行 \texttt{docker build -t mini-coagent . \&\& docker run --rm mini-coagent} 即可自动执行测试和评测。若本地网络无法拉取 Docker Hub 基础镜像，Dockerfile 也保留了 \texttt{BASE\_IMAGE} 参数，便于在已有 Python 3.11 镜像上复现实验。该工程化部分对应作业中“一键复现”和标准化环境的要求。
+
+\section{局限、改进与 LLM 声明}
+当前原型在 quiescence 后统一修复，而论文协议更强调在线通知与 Agent 自修复；依赖传播基于资源 footprint，尚不能表达任意语义依赖；Workspace 也是内存实现，没有覆盖真实 shell、git 或 Kubernetes 这类外部副作用。后续可加入 SQLite 持久化日志、在线通知、真实代码仓库 workload、非幂等 RMW 工具，以及 replay 后自动运行测试。
+
+项目整体思路、系统边界、运行时抽象、工作负载和评测标准由作者基于作业要求与论文理解确定。LLM 仅作为辅助工具，用于概念核对、文档润色、少量候选片段建议和调试检查。最终代码、测试结论、图表解释与报告表述均经过人工审查。完整声明见 \texttt{LLM\_USAGE.md}。
+
+\begin{thebibliography}{9}\scriptsize
+\bibitem{coagent}
+H. Lyu, D. Zhang, M. Wu, X. Wei, and H. Chen, ``CoAgent: Concurrency Control for Multi-Agent Systems,'' arXiv:2606.15376, 2026.
+
+\bibitem{occ}
+H. T. Kung and J. T. Robinson, ``On optimistic methods for concurrency control,'' ACM Transactions on Database Systems, 1981.
+
+\bibitem{saga}
+H. Garcia-Molina and K. Salem, ``Sagas,'' Proceedings of ACM SIGMOD, 1987.
+\end{thebibliography}
+
+\end{document}
